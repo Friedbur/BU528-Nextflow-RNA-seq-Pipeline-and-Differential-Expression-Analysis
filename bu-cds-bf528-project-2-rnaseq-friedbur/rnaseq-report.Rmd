@@ -1,0 +1,527 @@
+---
+title: "Project 2: RNAseq"
+author: "Your Name"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: false
+---
+
+> **Note:** Sections marked **Instructions:** are scaffolding to guide you. Delete every
+> instruction block once you've filled in the section, so the final document contains
+> only your analysis and writing. Delete this section as well.
+> If there is anything missing here or mistakes, please use the textbook guidelines as the
+> ultimate source of truth.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+```{r libraries}
+# Load the packages you use in this analysis here
+if (!require("BiocManager", quietly = TRUE))
+    install.packages("BiocManager")
+
+BiocManager::install("fgsea")
+
+library(tidyverse)
+library(DESeq2)
+library(fgsea)
+library(pheatmap)
+```
+
+```{r load_data}
+# Read in your counts matrix, gene ID / name mapping, and sample metadata
+
+counts <- read_csv("full_results/counts/counts_matrix.csv")
+
+names <- read_tsv("full_results/gene_names/gene_names.txt", 
+                  col_names = c("gene ID", "gene_name"))
+
+metadata <- tibble(
+  sample = c("control_rep1", "control_rep2", "control_rep3", "exp_rep1", "exp_rep2", "exp_rep3"),
+  condition = c("control", "control", "control", "exp", "exp", "exp")
+) 
+
+```
+
+# Phase 1: Blind analysis
+
+## Experimental Design
+
+> Our experiment is based around analyzing human RNAseq data.There were 2 groups, control and experimental. In each group there were 3 samples/replicates (3 controls and 3 experiments) that eached contained 2 reads, an r1 and r2. I dont think/there doesnt appear to be any covariates.The design of the experiment can support single comparison of controls vs experimental results. It wont be able to showcase real biological complexity involved in interaction or time dependent effects, or other complex biologic pathway interactions lacking in cell lines. Some potential cofounders im concerned about is the overall small sample size, as we only have 12 total FastQ files across 6 total replicates.
+>
+
+
+## Methods
+
+> Starting with our nextflow pipeline, seqeuncing reads were processed in Nextflow (v26.04.6). FastQC (v0.12.1) was used with its default parameters to assess the FASTQ file's read quality. STAR (v2.7.11b) was used to create an index and align our reads. First the index was created from the a provided GRCh38 primary genome assembly with default parameters. Next the reads were aligned using this index using the "zcat" parameter. MultiQC(v1.33) using deaful parameters combined the alignments and the FastQC results into one organized report. The reads were assigned to genes with the help of VERSE (v0.1.5) using default parameters and "-s" allowing it to count overlapping readswith exons and counting them each gene. Finally a python script was used to make a matrix of the sample gene counts, along with a table containing matching Ensmbl gene ID's and their gene name.
+
+## Read Quality Control
+
+
+> when analyzing the MultiQC report, the report showed alot of good signs and indications of really high quality. Firstly, it showed that there were a lot of reads, as the 6 samples  had a depth of 84.5 - 118.9  million paired ends. For FASTQC,every file passed the catagories of sequence counts, sequence quality, per sequence quality, GC content, N content, sequence distribution, and adapter content. The alignment range was really good as 95.8-97.8% was aligned, and 91.9-94% were uniquly aligned. These numbers also include our multimappers, as the range for multimapping was 3.7-4.9%. Our unmapped percentages were only 2.1-4.2%, along with a mismatch rate of only 0.2% in all samples.
+
+
+>While all of the results and overall report showcase high quality, there were a few things that were flagged on this report, but nothing that caused concern or doubt over the quality. The per base sequence content was flagged as every R1 rile failed, and every R2 file was flagged. Im assuming this is most likely caused by the first few early sequences being biased, which is not out of the ordinary for RNAseq experiments. All files also failed the sequence duplication levels as the range was sitting between 73.6 - 76%, which is very high. While the rate is high, it is not alarming because of the very large depth and total read amount, its expected that these highly expressed genes will be expressed multiple times. Finally, the last flag was for possible adapter contamination in the overrepresented sequence column. 6 files were flagged as having overrepresented sequences, but they thankfully made up less than .02% of all reads, and showed that while there was primer/adapter contamination, it was very minimal and most likely wouldnt need any fixing or trimming.
+
+
+## Filtering the Counts Matrix
+
+> My goal for filtering was ultimtly to remove genes with low counts. At first I was just planning on removing genes whos all counts were 0, but after looking more into what this data will be used for and DESeq parameters, it would have made all the 0's NA anyway even if I didnt remove them. After doing more deep dives into the filtering and Deseq2 website, I saw that a universal and standard practice was to keep genes that had at least 10 reads. While this filtering method is standard and did work to clean up the data, there was still a very large number of genes at 0. After looking at alternatives and thinking of other sensical ways of filtering, I ended up keeping the at least 10 reads, but made it to only keep genes that had at least 10 reads in at least half of the samples, at minimum having 10 reads in at least 3 of the 6 samples. 
+
+>The data  started with 63,241 genes to only having 21,238 genes, removing a total of 42,003. I was worried about removing genes that had significance, but I did run a comparssion of both filters I proposed, the 10 reads and the 10 reads in at least 3 samples, and the only noticble difference was just cleaning up the obvious shape and trend in both and removing a lot of weaker or 0 read genes. I thought it was sensible if there were 10 reads in at least half to showcase a stronger case of pattern and 3 is samples is the size of a group (3 control vs 3 experimental), meaning that it matches the number of replicates per group, so a gene must be detected in at least one full group’s worth of samples.
+
+```{r filter_counts}
+# Filter the counts matrix
+
+counts_matrix <- data.frame(counts)
+rownames(counts_matrix) <- counts$gene
+counts_matrix <- counts_matrix[,-1]
+
+before <- nrow(counts_matrix)
+half_filtered <- rowSums(counts_matrix >=10)
+full_filtered <- counts_matrix[half_filtered >=3, ]
+
+
+after <- nrow(full_filtered)
+
+genes <- before - after
+
+before
+after
+genes
+
+
+```
+
+```{r counts_distribution_before}
+# Plot the distribution of counts before filtering
+
+before_long <- pivot_longer(counts, cols = -gene,
+                            names_to = "sample", values_to = "count")
+
+
+ggplot(before_long, aes(x = log10(count + 1))) +
+  geom_histogram(bins = 50, fill = "slateblue", color = "black") +
+  labs(title = "Distribution of counts before filtering",
+       x = "log10(count + 1)", y = "Number of gene-sample values")
+```
+
+```{r counts_distribution_after}
+# Plot the distribution of counts after filtering
+
+after_table <- full_filtered
+after_table$gene <- rownames(after_table)
+
+after_long <- pivot_longer(after_table, cols = -gene,
+                           names_to = "sample", values_to = "count")
+
+ggplot(after_long, aes(x = log10(count + 1))) +
+  geom_histogram(bins = 50, fill = "slateblue", color = "black") +
+  labs(title = "Distribution of counts after filtering",
+       x = "log10(count + 1)", y = "Number of gene-sample values")
+```
+
+## Differential Expression Analysis
+
+> Differntial expression analysis was perfmred using DESeq2 between the experimental and the control samples. The genes being tested were the 20,579 genes that were passed with the filtering from the 63241 starting total. When running the analysis with a p-value thresshold of 0.05, there were 1,244 genes deemed significant. Of those 1,244 genes there were 570 upregulated and 674 downregulated. Using the padj of 0.05, the top 10 significant genes, regardless of up/down regulation were shown in a top 10 table. The up and down were seperated based on whether their log2foldchange was greater then or less then 0, indictaing whether a gene was upregulated or downregulated.
+
+> After determining the significant and regulated genes, I submitted the genes to DAVID for enrichment analysis. My background genes were the genes that passed filtering (the 20,579 genes) instead of using the full whole human genome background. I figured it just made more sense to use the genes that passed filtering as our background as we established they were expressed at levels that were detectable enough to even be considered significant. The default background would include genes we didnt even detect and using the smaller gene pool I assumed would return stronger enrichment results if genes were enriched since it was a smaller pool. I submitted the upregulated and downregulated genes seperatly as their own lists. 
+
+
+```{r deseq2}
+# Run DESeq2
+
+metadata_df <- data.frame(metadata)
+rownames(metadata_df) <- metadata_df$sample
+
+metadata_df$condition <- factor(metadata_df$condition, levels = c("control", "exp"))
+
+
+all(rownames(metadata_df) == colnames(full_filtered))
+
+dds <- DESeqDataSetFromMatrix(countData = as.matrix(full_filtered),
+                              colData = metadata_df,
+                              design = ~ condition)
+
+dds <- DESeq(dds)
+
+
+result <- results(dds, alpha = 0.05)
+summary(result)
+```
+
+```{r top10_table}
+
+res_df <- as.data.frame(result)
+res_df$`gene ID` <- rownames(res_df)
+res_df <- left_join(res_df, names, by = "gene ID")
+
+
+res_ordered <- res_df[order(res_df$padj), ]
+top10 <- head(res_ordered, 10)
+
+
+top10 <- top10[, c("gene ID", "gene_name", "baseMean", "log2FoldChange",
+                   "pvalue", "padj" )]
+top10$baseMean <- round(top10$baseMean, 1)
+top10$log2FoldChange <- round(top10$log2FoldChange, 2)
+
+
+top10
+
+
+```
+
+```{r significant_genes}
+# Number of significant genes at your padj threshold, split into up- and downregulated
+
+padj_cutoff <- 0.05
+
+
+sig <- res_df[!is.na(res_df$padj) & res_df$padj < padj_cutoff, ]
+
+
+up <- sig[sig$log2FoldChange > 0, ]
+down <- sig[sig$log2FoldChange < 0, ]
+
+nrow(sig)
+nrow(up)
+nrow(down)
+```
+
+```{r enrichment_input}
+# Prepare / write out gene lists and background for DAVID or Enrichr
+
+up_ids <- sub("\\..*", "", up$`gene ID`)
+down_ids <- sub("\\..*", "", down$`gene ID`)
+background_ids <- sub("\\..*", "", res_df$`gene ID`)
+
+
+up_ids <- unique(up_ids)
+down_ids <- unique(down_ids)
+background_ids <- unique(background_ids)
+
+
+length(up_ids)
+length(down_ids)
+length(background_ids)
+
+
+writeLines(up_ids, "up_genes.txt")
+writeLines(down_ids, "down_genes.txt")
+writeLines(background_ids, "background_genes.txt")
+
+
+```
+
+## Sample Quality Control
+
+> **Instructions (2 paragraphs):** 
+
+> The filtered counts were normalized using the VST, and the PCA plots were run on the VST normalized data. The PCA plots show nice grouping as there is a distinct seperation.clustering based off condition (experimental vs control). The control clustering is stronger as all 3 cluster nicly together in the upper left quadrant, while only 2 of the 3 experimental cluster closly together in the upper right quadrant. The 3rd experimental one actually sits about almost halfway between the groups of PCA1. Even though the 3rd experimental doesnt cluster strongly, there is still a clear seperation between experimental and control.
+
+> For the heat map, it shows a fairly similar finding as the PCA plots. It once again shows the controls are very close to each other, and the experimetals are also closer to each other, minus experimental 3, but 3 is still closer to the other 2 experimentals then it is to the controls. The distance for the controls sit about 10-17, and the distance for the experimental sit at about 17, while experimental 3 is about 30. Even though we have established expiermtal 3 is less clustered, I still think its worth keeping it since having 3 samples is the minimum for statistical importance, and it will be a lot less significant or worthwhile to compare only 2 samples to 3 samples. 
+
+```{r normalize}
+# Normalize the filtered counts (rlog or VST)
+
+vsd <- vst(dds, blind = TRUE)
+
+head(assay(vsd))
+```
+
+```{r pca}
+# PCA biplot of PC1 vs. PC2 
+pca_data <- plotPCA(vsd, intgroup = "condition", returnData = TRUE)
+
+percent_var <- round(100 * attr(pca_data, "percentVar"), 1)
+
+ggplot(pca_data, aes(x = PC1, y = PC2, color = condition, label = "")) +
+  geom_point(size = 4) +
+  geom_text(vjust = -1, show.legend = FALSE) + scale_color_manual(values = c("control" = "steelblue", "exp" = "blueviolet")) +
+  labs(title = "PCA of VST-normalized counts",
+       x = paste0("PC1: ", percent_var[1], "% variance"),
+       y = paste0("PC2: ", percent_var[2], "% variance")) +
+  theme_minimal(base_size = 12)
+
+
+```
+
+```{r sample_distances}
+# Heatmap or graphic of sample-to-sample distances
+
+
+sample_dists <- dist(t(assay(vsd)))
+sample_dist_matrix <- as.matrix(sample_dists)
+
+heat_colors <- colorRampPalette(c("lightskyblue", "lightpink"))(100)
+pheatmap(sample_dist_matrix,
+         clustering_distance_rows = sample_dists,
+         clustering_distance_cols = sample_dists,col = heat_colors,
+         main = "Sample-to-sample distances")
+
+```
+
+## DAVID / Enrichr results
+
+> For the upregulated genes, some of the top genes that were most strongly enriched covered biological pathways/terms related to extracellular processes and other secreted proteins and their related activities. Some of the top terms include glycoprotein, extracellular region, signal, secreted, extracellular matrix, cell surface, cell adehsion, and many other terms extraceullular terms. For the downregulated genes, the top terms followed a pattern of neural activity and other terms, with the top terms including synapse, neuron projection, axon, ion channels, neuronal cell body, receptor signaling pathways, and many more. Overall, the patterns from the top 10 table and the up and down results seem to indicate that the conditions turn up and enrich cellular matrix and extraceullular programs and downregulate and turn down neural programs and synaptic pathways.
+
+
+
+```{r fgsea}
+# Run fgsea using C2 canonical pathways and log2 fold change as the ranking metric
+
+res_fgsea <- res_df[order(res_df$log2FoldChange, decreasing = TRUE), ]
+res_fgsea <- res_fgsea[!duplicated(res_fgsea$gene_name), ]
+
+pathways <- gmtPathways("/projectnb/bf528/students/friedbur/project_2/bu-cds-bf528-project-2-rnaseq-friedbur/c2.cp.v2026.2.Hs.symbols.gmt")
+
+rnk_list <- setNames(res_fgsea$log2FoldChange, res_fgsea$gene_name)
+
+set.seed(67)
+fgsea_results <- fgsea(pathways, rnk_list, minSize = 15, maxSize = 500 )
+
+
+
+fgsea_ordered <- fgsea_results[order(fgsea_results$padj, decreasing = FALSE), ]
+
+fgsea_df <- as.data.frame(fgsea_ordered)
+
+answer <- sum(fgsea_df$padj < 0.05, na.rm = TRUE)
+
+fgsea_df
+nrow(fgsea_df)
+answer
+
+```
+
+```{r fgsea_plot}
+# Plot the top significantly enriched pathways
+
+
+ups <- fgsea_df[!is.na(fgsea_df$padj) & fgsea_df$padj < 0.05 & fgsea_df$NES > 0, ]
+
+up_paths <- head(ups[order(ups$padj), ], 10)
+
+up_paths$pathway <- gsub("REACTOME_|WP_|PID_", "", up_paths$pathway)
+up_paths$pathway <- str_trunc(gsub("_", " ", up_paths$pathway), 45)
+
+ggplot(up_paths, aes(x = NES, y = reorder(pathway, NES))) +
+  geom_col(fill = "hotpink") +
+  labs(title = "Pathways up in experimental (padj < 0.05)",
+       x = "Normalized enrichment score (NES)", y = "") +
+  theme_minimal(base_size = 12) +
+  theme(plot.title.position = "plot")      
+
+
+down <- fgsea_df[!is.na(fgsea_df$padj) & fgsea_df$padj < 0.05 & fgsea_df$NES < 0, ]
+
+down_paths <- head(down[order(down$padj), ], 10)
+
+down_paths$pathway <- gsub("REACTOME_|WP_|PID_", "", down_paths$pathway)
+down_paths$pathway <- str_trunc(gsub("_", " ", down_paths$pathway), 45)
+
+ggplot(down_paths, aes(x = NES, y = reorder(pathway, NES))) +
+  geom_col(fill = "slateblue") +
+  labs(title = "Pathways down in experimental (padj < 0.05)",
+       x = "Normalized enrichment score (NES)", y = "") +
+  theme_minimal(base_size = 12) +
+  theme(plot.title.position = "plot")
+
+
+top_paths <- rbind(up_paths, down_paths)
+
+top_paths$pathway <- gsub("REACTOME_|WP_|PID_", "", top_paths$pathway)
+top_paths$pathway <- str_trunc(gsub("_", " ", top_paths$pathway), 45)
+
+ggplot(top_paths, aes(x = NES, y = reorder(pathway, NES), fill = NES > 0)) +
+  geom_col() +
+  scale_fill_manual(values = c("TRUE" = "hotpink", "FALSE" = "slateblue"),
+                    labels = c("TRUE" = "Up ", "FALSE" = "Down"),
+                    name = "") +
+  labs(title = "Top enriched pathways (fgsea, padj < 0.05)",
+       x = "Normalized enrichment score (NES)", y = "") +
+  theme_minimal(base_size = 12) +
+  theme(plot.title.position = "plot",
+        legend.position = "bottom")
+
+```
+
+## fgsea results
+
+> For the GSEA analysis, a ranked list was created using the most ordered rankfoldchange of the genes, and those logfold2changes were used, along with the gene names, to generate the results. When alanyzing with a padj value of less then 0.05 from the results, there were 2504 pathways, of those there were 32 with a padj value of less than 0.05. When examining and plotting these results, the top 10 most significant upregulated pathways were The main upregulated pathways were extracellular matrix organization and collagen fibril assembly, integrin signaling, and several p53-73 pathways. The main downregulated pathways were neuronal related, including neuronal system, transmission across chemical synapses, neurotransmitter receptors, synaptic vesicle pathway, and potassium channels.
+
+## Comparing DAVID/Enrichr and fgsea
+
+> Overall, both models show the same overall patterns in both upregulated and downregulated genes and pathways. Overall both supported the determination of upregulation in extracellular matrix processes and components, and downregulation in neural activities. The fgsea results highlighted new information in relation to specific numbered pathways such as several p53, 63, and 73 pathways, whereas DAVID's results were broader terms related somewhat related to those pathways in some smaller form. It appears those are related to apoptosis or cellular death/defense when looking more into those pathways in compared to DAVID's results. DAVID also was a lot more protein centered terms, like glycoprotein, disulfide bonds, etc, that werent actually covered in fsgea.
+
+## Interpretations
+
+> The analysis of the experiment showed that there was a large and noticable gene expression change. Of the 20,579 genes tested, 1,244 were significant when padj was less than 0.05, and of those genes570 were upregulated and 674 downregulated. The major pattern of change appeared to shift the cell away from a neuron centered and communicative  state to a more extracellularly active, matrix state, possibly showing signs of cellular stress or even early stages of apoptosis. This idea is supported by our enrichment and DAVID terms. The upregulated genes were mostly extracellular and secreted proteins, with very strong enrichment for the extracellular matrix and cell adhesion. The downregulated genes were mostly neuron system related, with terms such as synapse, axon, nervous system development, neurotransmitter receptors, and neuron projection.
+
+> The strongest support comes from our mathing terms/pathways found in both our DAVID and fgsea results. For David, extracellular matrix was the most enriched in upregulated genes, and synapse was the most enriched in our downregulated genes. The fgsea results followed a similar pattern, with p53 pathway, which is associated with cellular stress as the most upregulated pathway, and neural systems the most downregulated.These noted differences were also shown and supported by our PCA plot, as there was distinct clustering based of the samples condition state (experimental vs control).
+
+
+## Your Conclusions and Follow-up
+
+
+### Validation experiments
+
+> 1. Repeat the experiment.
+  Even though this is a very basic method, growing new control and experimental samples and repeating the experiment could help validate and solidify the results. ZThis is especially true with the concering experimental 3 sample, which didnt have as strong clustering. If we grew new samples and did the RNAseq experiment again, we could examine whether the findings were the same, and if they were aour results could hold. If different terms appeared and the findings were not the same, then we the first experiments results would not be deemed reliable.
+  
+> 2. Perform PCR on the top up and down regulated genes.
+  RNAseq measured all the genes, but by doing PCR we could examine just a few genes, specifically the top regulated ones to see if they follow the patterns shown in our results. We could examine the genes and see if 
+
+
+### Follow-up experiments
+
+
+> 1. Examine the samples at different time frames after the experiment.
+ I would RNa sample from the samples, but at different time periods after the condition treatment rather then the same time. This could allow us to see what changes occur first, and if certin events change based off time passed. It could also show if the apoptosis/cell stress was correct if measured at different times, if more cell stress or even cell deth occured as more time under conditions passed.
+ 
+> 2. 
+  It may be helpful to repeat the experiment but with different cell types then the ones used. If we used a different species cell type, and the sasme up and down regulation was present, it could support a more generalized effect that isnt just occuring in our first species sample, and could be a more normalized pattern across  many cell types.
+  
+
+
+# Phase 2: Informed analysis
+
+
+## Introduction
+
+
+> The authors reported that a gene called TYK2 is linked to the disease known as diabetes. This disease causes immune responses on the pancrease where insulin is produced. The study aimed to investigate what the TYK2 gene actually does when the insulin making cells that are normally attacked start developing and maturing. The experiment removed the gene from human cells and instead grew thyem with pancreas cells. They used RNA-seq to see which specific genes were up and down regulated when this gene was removed. Finally, they used enrichment to see what the gene actually doess and what is linked to during these pocesses.
+
+
+## Replicate Figures 3C and 3F
+
+
+```{r volcano_plot}
+# Volcano plot similar to figure 3C
+
+volcano_df <- res_df[!is.na(res_df$padj), ]
+
+# A padj of exactly 0 would give infinity, so change it to a tiny number
+volcano_df$padj[volcano_df$padj == 0] <- 1e-300
+
+# Label each gene as Up, Down, or Not significant (padj < 0.01, like the paper)
+volcano_df$status <- "Not significant"
+volcano_df$status[volcano_df$padj < 0.01 & volcano_df$log2FoldChange > 0] <- "Up"
+volcano_df$status[volcano_df$padj < 0.01 & volcano_df$log2FoldChange < 0] <- "Down"
+
+# The genes the paper talks about
+label_genes <- volcano_df[volcano_df$gene_name %in% c("KRAS", "NEUROG3", "NKX2-2"), ]
+
+ggplot(volcano_df, aes(x = log2FoldChange, y = -log10(padj), color = status)) +
+  geom_point() +
+  scale_color_manual(values = c("Up" = "hotpink", "Down" = "slateblue",
+                                "Not significant" = "gray")) +
+  labs(title = "Volcano plot: experimental vs control",
+       x = "log2 fold change", y = "-log10 adjusted p value")
+
+```
+
+```{r figure_3f}
+# Enrichment plot resembling figure 3F using your DAVID/Enrichr or fgsea results
+
+sig <- fgsea_df[!is.na(fgsea_df$padj) & fgsea_df$padj < 0.05, ]
+
+# For each pathway, work out the percent of its genes in the leading edge
+percent <- c()
+for (i in 1:nrow(sig)) {
+  percent[i] <- 100 * length(sig$leadingEdge[[i]]) / sig$size[i]
+}
+sig$percent <- percent
+
+
+sig$pathway <- gsub("REACTOME_|WP_|PID_", "", sig$pathway)
+sig$pathway <- gsub("_", " ", sig$pathway)
+sig$pathway <- str_trunc(sig$pathway, 50)
+
+# Top 5 up pathways
+up_sig <- sig[sig$NES > 0, ]
+up_sig <- up_sig[order(up_sig$padj), ]
+up_sig <- head(up_sig, 5)
+
+# Top 5 down pathways
+down_sig <- sig[sig$NES < 0, ]
+down_sig <- down_sig[order(down_sig$padj), ]
+down_sig <- head(down_sig, 5)
+
+# Plot for the up pathways
+ggplot(up_sig, aes(x = percent, y = reorder(pathway, percent), fill = padj)) +
+  geom_col() +  
+  scale_fill_gradient(low = "green", high = "tomato") +
+  labs(title = "Pathways up in experimental",
+       x = "Percent of pathway genes", y = "")
+
+# Plot for the down pathways
+ggplot(down_sig, aes(x = percent, y = reorder(pathway, percent), fill = padj)) +
+  geom_col() + scale_fill_gradient(low = "green", high = "tomato") +
+  labs(title = "Pathways down in experimental",
+       x = "Percent of pathway genes", y = "")
+
+```
+
+### 1. Up- and downregulated genes
+
+
+> A big difference was the threshold used by the authors of the paper, as they had a threshold of 0.01, where as my results used the value of 0.05. The authors found 319 upregulated genes, and 412 downregulated genes at that threshold. For my analysis, I used a padj threshold value of 0.05, and found 570 up regulated, and 670 down regulated genes. Even though we used different thresholds and overall theirs was stricter, we both had the same pattern of finding more downregulated genes then upregulated genes.
+
+```{r compare_counts}
+# Number of up- and downregulated genes at the authors' significance threshold
+
+sig_paper <- res_df[!is.na(res_df$padj) & res_df$padj < 0.01, ]
+paper_up <- nrow(sig_paper[sig_paper$log2FoldChange > 0, ])
+paper_down <- nrow(sig_paper[sig_paper$log2FoldChange < 0, ])
+
+paper_up
+paper_down
+
+
+res_df[res_df$gene_name %in% c("KRAS", "NEUROG3", "NKX2-2", "TYK2"),
+       c("gene_name", "log2FoldChange", "padj", "pvalue")]
+
+```
+
+|                | Your results | Reported in paper |
+|----------------|--------------|-------------------|
+| Upregulated    |    327       |        319        |
+| Downregulated  |    399       |        412        |
+
+
+
+### 2. Enrichment comparison
+
+> The main up enrichments the paper found were extracellular matrix organization, integrin cell surface interactions, ECM proteoglycans, and receptor tyrosine kinase signaling.The main down enrichments found were regulation of B-cell development, the neuronal system, and regulation of gene expression in B-cells. While the specific terms differ slightly, the main themes are matched in both my results and the papers results. Extra cellular matrix and integrin signaling were shwon to be upregulated in my david results, along withextracellular matrix organization and integrin pathway shown being upregulated from my fgsea results. For my downregulated, both DAVID and fsgea foudn terms including neuronal system synapse, and nervous system development. Tyhe main noticable difference was the lack of reference to the p53 pathways, which were not mentioned in the paper but mentioned fairly often in my fsgea results.
+
+
+### 3. Sources of discrepancy
+
+> The main sources of discrepency were the differing thresholds used, and the different gene filtering methods. Firstly, I used a padj value of 0.05 for my cuttoff, while the authors used 0.01 for padj, and actually also included FDR values less than 1. By doing this, my results contained a lot more genes as my rerstrictions were less restrictive then the papers. In order to test this, I would rerun my analysis with their padj threshold value, and also apply fdrtoosl to my DESeq2 run. I would look and try to see  whether the number of up and down genes changes at all, and if they do whether they move more towards the trend of  319 and 412 like the paper got. I do believe this would be true, because even when I reran my check with thewir threshold, the number of genes did get closer to their results, and that is even including the broader gene filtering from my DESseq unaltered.
+
+> Secondly, the other biggest discrepency was the filtering system used, as they removed genes with fewer then 50 reads across all samples, while I only removed genes that had less than 10 reads across half the samples. My less restrictive filtering once again can be explination to why I have more genes in my outcome then them, as their filtering was more restrictive. I would once again just rerun my filtering but with their50 reads requirements across all samples.
+
+
+
+## Comparing Interpretations
+
+> Overall, I believe both our results showed similar findings and patterns, but the authors were more detailed and specific about their findings. The authors claimed that KRAS was the most significantly upregulated gene,and NEUROG3 and NKX2-2 were the most downregulated. This higher KRAS state actually shortned the cell cycle growth G1 phase and prevented NEUROG3 influence. These genes,TYK2, KRAS, NEUROG3 and NKX2-2 were actually present in my significant genes and followed similar patterns as KRAS was upregulated and NEUROG3 and NKX2-2 were downregulated.
+
+> Several of my other findings also align witht eh statements made by paper, as my enrichment and pathway terms follow a similar pattern. Both the paper and my own terms have extracellular matrix upregulated and neural systems downregulated. A big difference is however in the paper they clarify that these downregulated genes and pathways are more associated with endocrine system and B-cell development, rather than nuerons and the nervous syem itself. many of the genes however are shared with the neural system, probably explaining why they showed as nervous sytem rather then the endocrine system.  
+
+
+## Conclusions
+
+> The authors of the paper concluded that the TYK2 gene is a vital for endocrine formation in order to control the cell cycle and inhibit NEUROG3. While this is a lot more descriptive then my prediction and analysis, the patterns and overall state changes caused by this experiment were fairly similar to what I predcited. there were conditional shifts from neural activity towards extracellular and other adhesion processes. These pathways were both supported by my analsysi, and the papers analysis through DEseq, DAVID, and fsgea enrichment analysis. Both the paper and my analyis, while differing in the number of significantly regulated genes, both saw a pattern of more genes being downregulated then the total number of upregelated ones.
+
+# Session Info
+
+```{r session_info}
+sessionInfo()
+```
